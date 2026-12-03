@@ -68,6 +68,48 @@ Changes reach your fork's default branch only through pull requests. That is fin
 this workflow: agents branch from the **upstream** default branch, so your fork's
 default branch does not need to be up to date.
 
+## Host adjustment for EL 8/9 test images
+
+On an Ubuntu host with AppArmor, password logins to the EL 8/9 test images fail: sshd reports
+`Permission denied`, and `pm acceptance` ends with `AUTH_ERROR`. The cause is the PAM fix for
+CVE-2024-10041. `pam_unix` now always runs the helper `unix_chkpwd` to read `/etc/shadow`, but
+the AppArmor profile `unix-chkpwd` does not let the helper read that file. Affected images:
+`redhat:8/9`, `almalinux:8/9`, `oraclelinux:8/9`, `rockylinux:9`, `centos:stream9`. Images with the
+older PAM, such as `centos:stream8` and `rockylinux:8`, are not affected.
+
+Verified on 2026-12-03 on Ubuntu 24.04.5 LTS `redhat:8/9`, `almalinux:8/9`, `oraclelinux:8/9`,
+`rockylinux:9` and `centos:stream9` each pass `pm acceptance` (12 examples, 0 failures)
+with both `puppetcore8` and `puppetcore9`.
+
+The fix is a local override that grants only `dac_read_search`. The main profile stays unchanged:
+
+```bash
+sudo mkdir -p /etc/apparmor.d/local
+sudo tee /etc/apparmor.d/local/unix-chkpwd >/dev/null <<'EOF'
+# CoGeppetto test host: lets unix_chkpwd read /etc/shadow, so password logins work
+# for the EL 8/9 Litmus test images (PAM fix for CVE-2024-10041).
+# Affects all password checks on this host. Delete this file to revert.
+capability dac_read_search,
+EOF
+sudo apparmor_parser -r /etc/apparmor.d/unix-chkpwd
+sudo aa-status | grep -n unix-chkpwd    # must be listed under enforce mode
+```
+
+**Security impact:** The change applies to every password check that goes through `unix_chkpwd`
+on the host, not only to the test containers. The helper may now read `/etc/shadow` past Unix
+permission checks, which it could not do before. AppArmor path rules still limit which files it
+may open, but a compromised helper could read password hashes. Apply this only on a host that is
+dedicated to CoGeppetto, as described in the security note above.
+
+To revert:
+
+```bash
+sudo rm /etc/apparmor.d/local/unix-chkpwd
+sudo apparmor_parser -r /etc/apparmor.d/unix-chkpwd
+```
+
+After a revert, the EL 8/9 images listed above fail again with `AUTH_ERROR`.
+
 ## Daily use
 
 ```bash
