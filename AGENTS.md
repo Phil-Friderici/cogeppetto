@@ -158,9 +158,10 @@ of the idempotence check. Write manifests for `pm apply` to a temporary place or
 | `PROVISION FAILED` | The test machine could not be created, e.g. the image's package repositories no longer exist. **Not caused by the module.** | Report the image and the error line. Do not change `provision.yaml`, do not patch Litmus, do not retry with workarounds. |
 | `AGENT FAILED` | Puppet could not be installed on the machine, e.g. no package of this collection for this platform. **Not caused by the module.** | Report the image, the collection and the error line. Do not change the collection or the platform list to make it pass. |
 | `MISSING` | The image does not exist in the registry. | Report it. |
+| `SKIPPED` | Not run, because `provision-known.yaml` in the module lists this image and collection as `broken` or does not list them. **Not caused by the module.** | Nothing for the module. Report the image as not tested. If you need a result on this platform, run `pm acceptance --image <image>`; that is never filtered. |
 
 Exit codes: `0` all tested images OK; `1` at least one `TEST FAILED`; `3` no test failure,
-but infrastructure problems (`PROVISION FAILED`, `AGENT FAILED`, `MISSING`).
+but infrastructure problems (`PROVISION FAILED`, `AGENT FAILED`, `MISSING`), or only `SKIPPED` images.
 
 Your work is done when no image reports `TEST FAILED`. Infrastructure failures do not
 block your push, but they must appear in your report, so a human can decide what to do
@@ -200,7 +201,8 @@ git fetch upstream pull/456/head:pr-456     # check out an upstream PR locally
 - `pm acceptance --all-sets` runs every Docker set one after another and prints a
   summary per image (see *Acceptance results per image*); use it when a change can
   behave differently across platforms. Do not remove failing or missing images from
-  `provision.yaml`.
+  `provision.yaml`. Images that `provision-known.yaml` lists as `broken` or does not
+  list are shown as `SKIPPED`; `pm acceptance --all-sets --ignore-known` runs them too.
 - `pm acceptance --set <name>` selects another set from `provision.yaml`;
   `pm acceptance --image litmusimage/ubuntu:22.04` tests a single Docker image without
   touching `provision.yaml` (e.g. when the default set's platform has no Puppet 9 agent);

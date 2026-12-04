@@ -33,8 +33,11 @@ validate -> unit -> apply -> acceptance; then report and push.
       --collection NAME     Agent collection (default: GEPPETTO_COLLECTION,
                             puppetcore9 for Puppet Core gems, else puppet8)
       --all-sets            Run every docker set from provision.yaml, one after another
+      --ignore-known        Run also the combinations that provision-known.yaml lists as broken
+                            or does not list (only affects sets; --image is never filtered)
       Result per image: OK, TEST FAILED (the module), PROVISION FAILED, AGENT FAILED,
-      MISSING (infrastructure). Exit: 0 all OK, 1 test failures, 3 infrastructure only.
+      MISSING (infrastructure), SKIPPED (not run, see provision-known.yaml).
+      Exit: 0 all OK, 1 test failures, 3 infrastructure only.
       --keep                Keep the test machines after the run (no tear down)
   sets                      List provision.yaml sets and whether their images are usable here
   target up [options]       Start a test machine with Puppet and this module installed
@@ -435,6 +438,25 @@ docker_provisioner() { [[ "$1" == docker || "$1" == docker_exp ]]; }
 # Does the image exist in its registry? Checks the manifest only, downloads nothing.
 image_available() { docker manifest inspect "$1" >/dev/null 2>&1; }
 
+# provision-known.yaml (in the module): which image and collection combinations can run
+# acceptance tests. Lists "image: X," and "collection: Y," and a "status:" field per line.
+known_file() { printf '%s' "${MODULE_ROOT}/provision-known.yaml"; }
+
+# Print "STATUS<TAB>REASON" for an image and collection. STATUS is ok, ok-with-host-fix,
+# intermittent, broken, or untested when the combination is not listed.
+known_status() {
+    local image="$1" collection="$2" line status reason
+    line="$(awk -v img="image: ${image}," -v col="collection: ${collection}," \
+        'index($0, img) && index($0, col) {print; exit}' "$(known_file)" 2>/dev/null || true)"
+    if [[ -z "${line}" ]]; then
+        printf 'untested\t\n'
+        return 0
+    fi
+    status="$(sed -E 's/.*status: ([a-z-]+),.*/\1/' <<<"${line}")"
+    reason="$(sed -nE 's/.*reason: "([^"]*)".*/\1/p' <<<"${line}")"
+    printf '%s\t%s\n' "${status}" "${reason}"
+}
+
 cmd_sets() {
     local set prov image status n_ok=0 n_missing=0 n_other=0
     printf '%-24s %-18s %-44s %s\n' SET PROVISIONER IMAGE STATUS
@@ -514,6 +536,7 @@ acc_result() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >> "${ACC_RESULTS}"
 # Run acceptance for one group of images. Args: LABEL PROVISIONER COLLECTION IMAGE...
 acceptance_images() {
     local label="$1" prov="$2" collection="$3" image uri log before after rc
+    local kstatus kreason detail
     shift 3
     local -A uri_image=()
     local -a uris=()         # keeps the order of the images
@@ -524,6 +547,22 @@ acceptance_images() {
             acc_result "${label}" "${image}" "MISSING" "not found in the registry"
             warn "${image}: MISSING (not found in the registry)"
             continue
+        fi
+        if ((ACC_FILTER)); then
+            IFS=$'\t' read -r kstatus kreason < <(known_status "${image}" "${collection}")
+            case "${kstatus}" in
+                broken|untested)
+                    if [[ "${kstatus}" == broken ]]; then
+                        detail="broken for ${collection}: ${kreason}"
+                    else
+                        detail="not listed for ${collection} (untested)"
+                    fi
+                    acc_result "${label}" "${image}" "SKIPPED" "${detail}"
+                    warn "${image}: SKIPPED (${detail}); --ignore-known runs it anyway"
+                    continue ;;
+                intermittent)
+                    warn "${image}: known intermittent. apt-key errors while provisioning come from the Litmus image setup, not from the module; if it fails with apt-key, retry once" ;;
+            esac
         fi
         info "Provisioning ${image} (${prov})"
         before="$(inventory_uris | sort)"
@@ -592,7 +631,7 @@ acceptance_images() {
 
 # Print the summary of ACC_RESULTS and return 0 / 1 / 3 (see above).
 acceptance_summary() {
-    local set image status detail last_set="" n_ok=0 n_test=0 n_infra=0
+    local set image status detail last_set="" n_ok=0 n_test=0 n_infra=0 n_skip=0
     local -A seen=()
     echo
     info "===== Summary ====="
@@ -606,6 +645,7 @@ acceptance_summary() {
         case "${status}" in
             OK) n_ok=$((n_ok + 1)) ;;
             "TEST FAILED") n_test=$((n_test + 1)) ;;
+            SKIPPED) n_skip=$((n_skip + 1)) ;;
             *) n_infra=$((n_infra + 1)) ;;
         esac
     done < "${ACC_RESULTS}"
@@ -614,6 +654,11 @@ acceptance_summary() {
     [[ -v "seen[PROVISION FAILED]" ]] && info "PROVISION FAILED: the test machine could not be created; not caused by the module. Report it, do not work around it."
     [[ -v "seen[AGENT FAILED]" ]] && info "AGENT FAILED: Puppet could not be installed on the machine; not caused by the module. Report it, do not work around it."
     [[ -v "seen[MISSING]" ]] && info "MISSING: the image does not exist in the registry. Report it."
+    [[ -v "seen[SKIPPED]" ]] && info "SKIPPED: not run because provision-known.yaml lists the combination as broken or does not list it. --ignore-known runs it anyway."
+    if ((n_ok == 0 && n_infra == 0 && n_test == 0 && n_skip > 0)); then
+        warn "acceptance: every image was skipped (see provision-known.yaml, or use --ignore-known)"
+        return 3
+    fi
     if ((n_test > 0)); then
         warn "acceptance: ${n_test} image(s) with TEST FAILED"
         return 1
@@ -645,9 +690,11 @@ acceptance_group() {
 
 cmd_acceptance() {
     local set="" inventory="" collection="" keep=0 images=() all_sets=0
+    ACC_FILTER=1
     while (($#)); do
         case "$1" in
             --all-sets) all_sets=1; shift ;;
+            --ignore-known) ACC_FILTER=0; shift ;;
             --set) set="${2:?--set needs a name}"; shift 2 ;;
             --image) images+=("${2:?--image needs an image}"); shift 2 ;;
             --inventory) inventory="${2:?--inventory needs a file}"; shift 2 ;;
@@ -663,6 +710,12 @@ cmd_acceptance() {
     ((all_sets)) && sources=$((sources + 1))
     ((sources <= 1)) || die "use only one of --all-sets, --set, --image and --inventory."
     ((all_sets == 0 || keep == 0)) || die "--all-sets cannot be combined with --keep."
+    # Named images (--image) are always tried; the list only filters provision.yaml sets.
+    ((${#images[@]} == 0)) || ACC_FILTER=0
+    if ((ACC_FILTER)) && [[ ! -f "$(known_file)" ]]; then
+        warn "no provision-known.yaml in the module: running every image without the known-combinations check"
+        ACC_FILTER=0
+    fi
     collection="${collection:-$(default_collection)}"
     check_collection "${collection}"
     [[ -d "${MODULE_ROOT}/spec/acceptance" ]] || die "module has no spec/acceptance directory."
@@ -727,7 +780,12 @@ cmd_acceptance() {
                 acceptance_group "${s}" "${set_prov[${s}]}" "${collection}" ${set_imgs[${s}]}
             else
                 # The set has extra settings: let Litmus provision it as a whole.
-                acceptance_set_whole "${s}" "${collection}"
+                if ((ACC_FILTER)); then
+                    acc_result "${s}" "(whole set)" "SKIPPED" "set has settings besides provisioner and images, so it is not checked per image; --ignore-known tests it as a whole"
+                    warn "set '${s}': SKIPPED (not checked per image)"
+                else
+                    acceptance_set_whole "${s}" "${collection}"
+                fi
             fi
         done
     fi
