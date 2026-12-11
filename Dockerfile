@@ -115,7 +115,8 @@ RUN set -eu; \
 # Git: authenticate to GitHub with GH_TOKEN through the gh credential helper
 RUN git config --system credential.https://github.com.helper '' \
     && git config --system --add credential.https://github.com.helper '!gh auth git-credential' \
-    && git config --system init.defaultBranch main
+    && git config --system init.defaultBranch main \
+    && git config --system safe.bareRepository all
 
 # The container runs with the host user's UID/GID, which has no passwd entry in the
 # image (the image's default "ubuntu" user is removed so the name is free). The
