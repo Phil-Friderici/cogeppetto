@@ -77,10 +77,12 @@ find_module_root() {
 module_pdk_version() { jq -r '."pdk-version" // empty' "${MODULE_ROOT}/metadata.json"; }
 container_pdk_version() { pdk --version 2>/dev/null | tail -n 1; }
 
+# Copilot CLI's shell sets GIT_CONFIG_COUNT with safe.bareRepository=explicit, which
+# breaks PDK's Bundler git cache. Drop it for PDK only; the system config of the image applies.
 # Run PDK with known harmless noise removed from stderr, so agents do not try to "fix"
 # it. Currently: the Ruby 4 warning from the `logging` gem about `syslog`.
 pdk_run() {
-    pdk "$@" 2> >(grep -vE 'logging\.rb:[0-9]+: warning: syslog used to be loaded|^You can add syslog to your Gemfile or gemspec' >&2)
+    env -u GIT_CONFIG_COUNT pdk "$@" 2> >(grep -vE 'logging\.rb:[0-9]+: warning: syslog used to be loaded|^You can add syslog to your Gemfile or gemspec' >&2)
 }
 
 # Which gem world to use: Puppet Core or public rubygems.org.
